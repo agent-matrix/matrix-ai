@@ -1,0 +1,29 @@
+name: Public chat
+on:
+  pull_request:
+    paths: ['widget_server/**', '.github/workflows/public-chat.yml']
+  push:
+    branches: ['ultimate', 'feat/public-matrix-chat']
+permissions:
+  contents: read
+jobs:
+  widget:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r requirements.txt
+        working-directory: widget_server
+      - run: python -m unittest -v
+        working-directory: widget_server
+      - name: Build and verify the actual pinned public corpus
+        run: |
+          docker build -t matrix-public widget_server
+          docker run -d --name matrix-public -p 127.0.0.1:7860:7860 matrix-public
+          curl --retry 10 --retry-connrefused --retry-delay 2 -fsS http://127.0.0.1:7860/ready
+          curl -fsS -H 'Content-Type: application/json' -d '{"query":"matrix-cli pip install","session_id":"01010101-1234-4567-8123-0123456789ab"}' http://127.0.0.1:7860/v1/chat | python -c "import json,sys; d=json.load(sys.stdin); assert d['status']=='search_only' and any('/matrix-cli/' in s for s in d['sources']), d"
+      - if: failure()
+        run: docker logs matrix-public || true
