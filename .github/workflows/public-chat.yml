@@ -23,7 +23,7 @@ jobs:
         run: |
           docker build -t matrix-public widget_server
           docker run -d --name matrix-public -p 127.0.0.1:7860:7860 matrix-public
-          curl --retry 10 --retry-connrefused --retry-delay 2 -fsS http://127.0.0.1:7860/ready
+          curl --retry 10 --retry-all-errors --retry-delay 2 -fsS http://127.0.0.1:7860/ready
           curl -fsS -H 'Content-Type: application/json' -d '{"query":"matrix-cli pip install","session_id":"01010101-1234-4567-8123-0123456789ab"}' http://127.0.0.1:7860/v1/chat | python -c "import json,sys; d=json.load(sys.stdin); assert d['status']=='search_only' and any('/matrix-cli/' in s for s in d['sources']), d"
       - if: failure()
         run: docker logs matrix-public || true
