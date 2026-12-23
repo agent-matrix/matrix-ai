@@ -1,0 +1,2 @@
+matrix-knowledge @ https://codeload.github.com/ruslanmv/matrix-knowledge/zip/3ec8b42ea1e04ad45bd58c8c0661358800654465
+langfuse==4.7.1
