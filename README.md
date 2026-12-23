@@ -319,6 +319,21 @@ Server-Sent Events (SSE) streaming of token deltas. Production-safe middleware e
 * Provider selection logs (e.g., `Provider 'groq' succeeded in 0.82s`)
 * Metrics endpoints can be added behind an auth wall (Prometheus friendly)
 
+### Langfuse tracing (optional)
+
+Set three variables (as Space secrets in production) and every API request and model call shows up in Langfuse:
+
+```bash
+LANGFUSE_PUBLIC_KEY=pk-lf-...        # or the project's public key
+LANGFUSE_SECRET_KEY=sk-lf-...
+LANGFUSE_BASE_URL=https://us.cloud.langfuse.com   # EU: https://cloud.langfuse.com
+```
+
+* **One trace per request** (`POST /v1/chat`, `/v1/plan`, `/v2/deliberate`, …), tagged `matrix-ai`. Health checks and docs are not traced.
+* **Model calls nest under it:** `llm.cascade` with one generation per provider attempt (`llm.groq`, `llm.gemini`, `llm.router`), plus `llm.matrixllm` for deliberation. Each records provider, model, attempt, latency, token usage when the provider returns it, and the error class on failure (level `ERROR`).
+* **Privacy:** only operational fields are sent. Prompts, answers, error messages and query strings never are, the same rule as `widget_server`.
+* **Safe by default:** without the keys nothing is sent and nothing changes, and a Langfuse outage can never fail a request. The service name defaults to `matrix-ai` (`OTEL_SERVICE_NAME` overrides it).
+
 ---
 
 

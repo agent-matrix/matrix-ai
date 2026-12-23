@@ -33,6 +33,8 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
+from app.core import tracing
+
 # Optional SDKs; handled gracefully if absent
 try:
     from groq import Groq
@@ -377,18 +379,35 @@ class MultiProviderChat:
         temp = float(self.temperature if temperature is None else temperature)
         mx = int(self.max_new_tokens if max_new_tokens is None else max_new_tokens)
         last_err: Optional[Exception] = None
+        msgs = list(messages)
 
-        for provider in self.providers:
-            pname = getattr(provider, "name", provider.__class__.__name__)
-            t0 = time.time()
-            try:
-                result = provider.chat(messages, temp, mx, stream)
+        # Operational fields only (see app/core/tracing.py): no prompt or answer text.
+        with tracing.observe("llm.cascade") as cascade:
+            cascade.update(providers=[getattr(p, "name", p.__class__.__name__) for p in self.providers],
+                           stream=bool(stream), messages=len(msgs))
+            for attempt, provider in enumerate(self.providers, start=1):
+                pname = getattr(provider, "name", provider.__class__.__name__)
+                model = getattr(provider, "model", None) or getattr(provider, "primary", None)
+                t0 = time.time()
+                with tracing.observe(f"llm.{pname}", "generation", model=model) as gen:
+                    gen.update(provider=pname, attempt=attempt, stream=bool(stream),
+                               temperature=temp, max_new_tokens=mx)
+                    try:
+                        result = provider.chat(msgs, temp, mx, stream)
+                    except Exception as e:
+                        gen.update(ok=False, error_type=type(e).__name__, level="ERROR",
+                                   latency_ms=round((time.time() - t0) * 1000))
+                        logger.warning("Provider '%s' failed: %s", pname, e)
+                        last_err = e
+                        continue
+                    gen.update(ok=True, latency_ms=round((time.time() - t0) * 1000))
+                    if isinstance(result, str):
+                        gen["output_chars"] = len(result)
                 logger.info("Provider '%s' succeeded in %.2fs", pname, time.time() - t0)
+                cascade.update(provider=pname, attempts=attempt, ok=True)
                 return result
-            except Exception as e:
-                logger.warning("Provider '%s' failed: %s", pname, e)
-                last_err = e
-                continue
+            cascade.update(attempts=len(self.providers), ok=False, level="ERROR",
+                           error_type=type(last_err).__name__ if last_err else None)
 
         raise ProviderError(f"All providers failed. Last error: {last_err}")
 

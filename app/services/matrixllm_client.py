@@ -1,8 +1,12 @@
 from __future__ import annotations
 
 import os
+import time
 from typing import Any, Dict, List
+
 import httpx
+
+from app.core import tracing
 
 
 class MatrixLLMClient:
@@ -28,8 +32,24 @@ class MatrixLLMClient:
             "temperature": temperature,
             "stream": False,
         }
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
-            response = await client.post(f"{self.base_url}/chat/completions", json=payload, headers=headers)
-            response.raise_for_status()
-            data = response.json()
-        return str(data["choices"][0]["message"]["content"])
+        t0 = time.time()
+        with tracing.observe("llm.matrixllm", "generation", model=self.model) as gen:
+            gen.update(provider="matrixllm", temperature=temperature, messages=len(messages))
+            try:
+                async with httpx.AsyncClient(timeout=self.timeout) as client:
+                    response = await client.post(f"{self.base_url}/chat/completions", json=payload, headers=headers)
+                    gen["status_code"] = response.status_code
+                    response.raise_for_status()
+                    data = response.json()
+            except Exception as exc:
+                gen.update(ok=False, error_type=type(exc).__name__, level="ERROR",
+                           latency_ms=round((time.time() - t0) * 1000))
+                raise
+            usage = data.get("usage") or {}
+            if usage:
+                gen["usage"] = {k: int(v) for k, v in {
+                    "input": usage.get("prompt_tokens"), "output": usage.get("completion_tokens"),
+                    "total": usage.get("total_tokens")}.items() if isinstance(v, (int, float))}
+            content = str(data["choices"][0]["message"]["content"])
+            gen.update(ok=True, latency_ms=round((time.time() - t0) * 1000), output_chars=len(content))
+        return content
