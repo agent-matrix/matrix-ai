@@ -1,0 +1,13 @@
+{
+  "agent-matrix/matrix-ai": "5a0da838a2135d95390fa57c2a11ef199bb88ad2",
+  "agent-matrix/matrix-architect": "5b0e15077a07470abb3ec27f4e76364bc016c196",
+  "agent-matrix/matrix-cli": "a1697194953c11834c594fd4634be2b82f90d81b",
+  "agent-matrix/matrix-context": "1ddfd32965c28cf3d206d282bd356c0d22893558",
+  "agent-matrix/matrix-guardian": "376f24b12ee07dbe69671e182bfe49ca9738e6fb",
+  "agent-matrix/matrix-hub": "5d29091f2dbb293eeb7fe46b5d5af7a0ea25fa4f",
+  "agent-matrix/matrix-python-sdk": "1a4d94c10d565b7eeacd2f0ecf29b8e763de019c",
+  "agent-matrix/matrix-runtime": "4dfd54f29d5cd93f7d4e999e4b02716245ca6962",
+  "agent-matrix/matrix-system": "3993377be063bd8a5f94698119129cc45fc7bfaa",
+  "agent-matrix/matrixlink": "62101133563abd538a8a6594ee5d147e8aa67625",
+  "ruslanmv/matrix-knowledge": "3ec8b42ea1e04ad45bd58c8c0661358800654465"
+}
