@@ -237,3 +237,30 @@ def test_third_party_spans_never_exported(collector):
     for private in (b"fixture_secret_prompt", b"fixture_secret_completion", b"fixture_secret_exception",
                     b"opentelemetry.instrumentation.groq"):
         assert private not in data, private
+
+
+def test_stream_closed_or_dropped_before_first_chunk_is_ended(collector):
+    import gc
+
+    url, received = collector
+    from app.core import tracing
+
+    before = len(received)
+    with _langfuse_env(url):
+        tracing.reset()
+        never = _chain(_Stream("streamnever", ["a", "b"])).chat([], stream=True)
+        never.close()                                   # closed before any next()
+        dropped = _chain(_Stream("streamdropped", ["a", "b"])).chat([], stream=True)
+        del dropped                                     # never consumed, then discarded
+        gc.collect()
+        _flushed(received, b"llm.streamdropped")
+        time.sleep(0.5)
+        tracing.flush()
+    tracing.reset()
+    spans = _spans(received[before:])
+
+    def meta(name, key):
+        return spans[name].get(f"langfuse.observation.metadata.{key}")
+    assert meta("llm.streamnever", "error_type") == "Cancelled"
+    assert meta("llm.streamdropped", "error_type") == "Incomplete"
+    assert sum(1 for n in spans if n == "llm.cascade") >= 1

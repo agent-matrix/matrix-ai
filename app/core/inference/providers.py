@@ -439,35 +439,67 @@ class MultiProviderChat:
                 continue
             logger.info("Provider '%s' started streaming in %.2fs", pname, time.time() - t0)
             cascade.update(provider=pname, attempts=attempt)
-            return _traced_stream(result, gen, cascade, t0)
+            return _TracedStream(result, gen, cascade, t0)
         cascade.update(attempts=len(self.providers), ok=False, level="ERROR",
                        error_type=type(last_err).__name__ if last_err else None)
         cascade.end()
         raise ProviderError(f"All providers failed. Last error: {last_err}")
 
 
-def _traced_stream(result: Union[str, Iterable[str]], gen: "tracing.Observation",
-                   cascade: "tracing.Observation", t0: float) -> Generator[str, None, None]:
-    """Yield the provider's chunks; record the outcome when the stream ends."""
-    chars, outcome = 0, None
-    try:
-        for chunk in ([result] if isinstance(result, str) else result):
-            if isinstance(chunk, str):
-                chars += len(chunk)
-            yield chunk
-        outcome = {"ok": True}
-    except GeneratorExit:                       # the client stopped reading
-        outcome = {"ok": False, "error_type": "Cancelled", "level": "WARNING"}
-        raise
-    except Exception as e:
-        outcome = {"ok": False, "error_type": type(e).__name__, "level": "ERROR"}
-        raise
-    finally:
-        outcome = outcome or {"ok": False, "error_type": "Incomplete", "level": "WARNING"}
-        gen.update(output_chars=chars, latency_ms=round((time.time() - t0) * 1000), **outcome)
-        gen.end()
-        cascade.update(**outcome)
-        cascade.end()
+class _TracedStream:
+    """Iterator over the provider's chunks that records the outcome when the
+    stream ends: exhausted (ok), failed (error class) or closed early
+    (Cancelled), including a stream closed or dropped before its first
+    chunk, which a plain generator's ``finally`` would never see."""
+
+    def __init__(self, result: Union[str, Iterable[str]], gen: "tracing.Observation",
+                 cascade: "tracing.Observation", t0: float) -> None:
+        self._it = iter([result] if isinstance(result, str) else result)
+        self._gen, self._cascade, self._t0 = gen, cascade, t0
+        self._chars, self._done = 0, False
+
+    def __iter__(self) -> "_TracedStream":
+        return self
+
+    def __next__(self) -> str:
+        if self._done:
+            raise StopIteration
+        try:
+            chunk = next(self._it)
+        except StopIteration:
+            self._finish({"ok": True})
+            raise
+        except Exception as e:
+            self._finish({"ok": False, "error_type": type(e).__name__, "level": "ERROR"})
+            raise
+        if isinstance(chunk, str):
+            self._chars += len(chunk)
+        return chunk
+
+    def close(self) -> None:
+        """The consumer stopped reading (client disconnected)."""
+        if not self._done:
+            self._finish({"ok": False, "error_type": "Cancelled", "level": "WARNING"})
+        close = getattr(self._it, "close", None)
+        if close:
+            close()
+
+    def __del__(self) -> None:
+        if not self._done:
+            try:
+                self._finish({"ok": False, "error_type": "Incomplete", "level": "WARNING"})
+            except Exception:
+                pass
+
+    def _finish(self, outcome: Dict[str, Any]) -> None:
+        if self._done:
+            return
+        self._done = True
+        self._gen.update(output_chars=self._chars,
+                         latency_ms=round((time.time() - self._t0) * 1000), **outcome)
+        self._gen.end()
+        self._cascade.update(**outcome)
+        self._cascade.end()
 
 
 __all__ = [
