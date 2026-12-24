@@ -380,6 +380,8 @@ class MultiProviderChat:
         mx = int(self.max_new_tokens if max_new_tokens is None else max_new_tokens)
         last_err: Optional[Exception] = None
         msgs = list(messages)
+        if stream:
+            return self._chat_stream(msgs, temp, mx)
 
         # Operational fields only (see app/core/tracing.py): no prompt or answer text.
         with tracing.observe("llm.cascade") as cascade:
@@ -410,6 +412,62 @@ class MultiProviderChat:
                            error_type=type(last_err).__name__ if last_err else None)
 
         raise ProviderError(f"All providers failed. Last error: {last_err}")
+
+    def _chat_stream(self, msgs: List[Message], temp: float, mx: int):
+        """Streaming cascade. The trace stays open until the stream ends, so a
+        stream that fails or is cancelled midway is recorded as such, not as
+        a success at the moment the generator was created."""
+        last_err: Optional[Exception] = None
+        cascade = tracing.start("llm.cascade")
+        cascade.update(providers=[getattr(p, "name", p.__class__.__name__) for p in self.providers],
+                       stream=True, messages=len(msgs))
+        for attempt, provider in enumerate(self.providers, start=1):
+            pname = getattr(provider, "name", provider.__class__.__name__)
+            model = getattr(provider, "model", None) or getattr(provider, "primary", None)
+            t0 = time.time()
+            gen = cascade.child(f"llm.{pname}", "generation", model=model)
+            gen.update(provider=pname, attempt=attempt, stream=True,
+                       temperature=temp, max_new_tokens=mx)
+            try:
+                result = provider.chat(msgs, temp, mx, True)
+            except Exception as e:
+                gen.update(ok=False, error_type=type(e).__name__, level="ERROR",
+                           latency_ms=round((time.time() - t0) * 1000))
+                gen.end()
+                logger.warning("Provider '%s' failed: %s", pname, e)
+                last_err = e
+                continue
+            logger.info("Provider '%s' started streaming in %.2fs", pname, time.time() - t0)
+            cascade.update(provider=pname, attempts=attempt)
+            return _traced_stream(result, gen, cascade, t0)
+        cascade.update(attempts=len(self.providers), ok=False, level="ERROR",
+                       error_type=type(last_err).__name__ if last_err else None)
+        cascade.end()
+        raise ProviderError(f"All providers failed. Last error: {last_err}")
+
+
+def _traced_stream(result: Union[str, Iterable[str]], gen: "tracing.Observation",
+                   cascade: "tracing.Observation", t0: float) -> Generator[str, None, None]:
+    """Yield the provider's chunks; record the outcome when the stream ends."""
+    chars, outcome = 0, None
+    try:
+        for chunk in ([result] if isinstance(result, str) else result):
+            if isinstance(chunk, str):
+                chars += len(chunk)
+            yield chunk
+        outcome = {"ok": True}
+    except GeneratorExit:                       # the client stopped reading
+        outcome = {"ok": False, "error_type": "Cancelled", "level": "WARNING"}
+        raise
+    except Exception as e:
+        outcome = {"ok": False, "error_type": type(e).__name__, "level": "ERROR"}
+        raise
+    finally:
+        outcome = outcome or {"ok": False, "error_type": "Incomplete", "level": "WARNING"}
+        gen.update(output_chars=chars, latency_ms=round((time.time() - t0) * 1000), **outcome)
+        gen.end()
+        cascade.update(**outcome)
+        cascade.end()
 
 
 __all__ = [

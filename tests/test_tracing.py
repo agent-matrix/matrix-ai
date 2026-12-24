@@ -109,10 +109,12 @@ def test_requests_traced_health_not(collector):
 
         client = TestClient(create_app())  # no lifespan: no KB build
         client.get("/healthz")
-        client.get("/v1/fixture-missing-route?q=fixture_secret_query")
-        data = _flushed(received, b"/v1/fixture-missing-route")
+        client.get("/v1/fixture_secret_path?q=fixture_secret_query")
+        client.get("/v1/chat/fixture_secret_path_2")
+        data = _flushed(received, b"GET unmatched")
     tracing.reset()
-    assert b"GET /v1/fixture-missing-route" in data
+    assert b"GET unmatched" in data   # route template, never the raw path
+    assert b"fixture_secret_path" not in data
     assert b"matrix-ai" in data  # tag
     assert b"fixture_secret_query" not in data  # never the query string
     assert b"/healthz" not in data
@@ -134,3 +136,104 @@ def test_no_keys_no_tracing(collector):
     tracing.reset()
     time.sleep(0.5)
     assert b"llm.anything" not in b"".join(received[before:])
+
+
+class _Stream:
+    def __init__(self, name, chunks, fail_after=None):
+        self.name, self.model, self._chunks, self._fail = name, name + "-model", chunks, fail_after
+
+    def chat(self, messages, temperature, max_new_tokens, stream):
+        def gen():
+            for i, c in enumerate(self._chunks):
+                if self._fail is not None and i == self._fail:
+                    raise ValueError("fixture_secret_stream_error")
+                yield c
+        return gen()
+
+
+def _chain(*providers):
+    from app.core.inference.providers import MultiProviderChat
+
+    chain = MultiProviderChat.__new__(MultiProviderChat)
+    chain.providers, chain.temperature, chain.max_new_tokens = list(providers), 0.2, 64
+    return chain
+
+
+def _spans(data: bytes):
+    """Decode exported OTLP protobuf into {span name: attributes dict}."""
+    from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
+
+    out = {}
+    for blob in data:
+        req = ExportTraceServiceRequest()
+        try:
+            req.ParseFromString(blob)
+        except Exception:
+            continue
+        for rs in req.resource_spans:
+            for ss in rs.scope_spans:
+                for sp in ss.spans:
+                    out[sp.name] = {a.key: a.value.string_value or a.value.int_value or a.value.bool_value
+                                    for a in sp.attributes}
+    return out
+
+
+def test_stream_outcome_recorded_when_stream_ends(collector):
+    url, received = collector
+    from app.core import tracing
+
+    before = len(received)
+    with _langfuse_env(url):
+        tracing.reset()
+        ok = list(_chain(_Stream("streamok", ["fixture_secret_", "chunk"])).chat(
+            [{"role": "user", "content": "fixture_secret_question"}], stream=True))
+        assert ok == ["fixture_secret_", "chunk"]
+        it = _chain(_Stream("streambad", ["a", "b", "c"], fail_after=1)).chat([], stream=True)
+        assert next(it) == "a"
+        with pytest.raises(ValueError):
+            next(it)
+        cancelled = _chain(_Stream("streamcut", ["x", "y", "z"])).chat([], stream=True)
+        assert next(cancelled) == "x"
+        cancelled.close()                      # client disconnected
+        _flushed(received, b"llm.streamcut")
+        time.sleep(0.5)
+        tracing.flush()
+    tracing.reset()
+    blobs = received[before:]
+    data = b"".join(blobs)
+    spans = _spans(blobs)
+    def meta(name, key):
+        return spans[name].get(f"langfuse.observation.metadata.{key}")
+    assert meta("llm.streamok", "ok") in ("true", True)
+    assert meta("llm.streambad", "ok") in ("false", False)
+    assert meta("llm.streambad", "error_type") == "ValueError"
+    assert meta("llm.streamcut", "error_type") == "Cancelled"
+    for private in (b"fixture_secret_question", b"fixture_secret_chunk", b"fixture_secret_stream_error"):
+        assert private not in data, private
+
+
+def test_third_party_spans_never_exported(collector):
+    url, received = collector
+    from opentelemetry import trace as ot
+
+    from app.core import tracing
+
+    before = len(received)
+    with _langfuse_env(url):
+        tracing.reset()
+        lf = tracing.client()
+        assert lf is not None
+        # The global provider is not ours: auto-instrumentation can't use it.
+        with tracing.observe("llm.own_span"):
+            foreign = ot.get_tracer("opentelemetry.instrumentation.groq")
+            with foreign.start_as_current_span("chat fixture") as sp:
+                sp.set_attribute("gen_ai.prompt", "fixture_secret_prompt")
+                sp.set_attribute("gen_ai.completion", "fixture_secret_completion")
+                sp.record_exception(ValueError("fixture_secret_exception"))
+        data = _flushed(received, b"llm.own_span")
+    tracing.reset()
+    data = b"".join(received[before:])
+    assert b"llm.own_span" in data
+    for private in (b"fixture_secret_prompt", b"fixture_secret_completion", b"fixture_secret_exception",
+                    b"opentelemetry.instrumentation.groq"):
+        assert private not in data, private

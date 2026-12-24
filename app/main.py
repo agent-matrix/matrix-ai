@@ -107,6 +107,20 @@ TAGS_METADATA = [
 _UNTRACED = ("/health", "/healthz", "/ready", "/docs", "/redoc", "/openapi.json", "/static", "/favicon")
 
 
+def _route_template(app, scope) -> str:
+    """The matched route's path template, or "unmatched" (never the raw path)."""
+    from starlette.routing import Match
+
+    for r in app.router.routes:
+        try:
+            match, _ = r.matches(scope)
+        except Exception:
+            continue
+        if match == Match.FULL:
+            return getattr(r, "path", None) or "unmatched"
+    return "unmatched"
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     app.state.started_at = time.time()
@@ -172,9 +186,12 @@ def create_app() -> FastAPI:
         path = request.url.path
         if tracing.client() is None or path.startswith(_UNTRACED):
             return await call_next(request)
+        # Name the trace after the route template (/v1/plan, /items/{id}),
+        # never the raw path, which may carry user-controlled text.
+        route = _route_template(app, request.scope)
         t0 = time.time()
-        with tracing.observe(f"{request.method} {path}", tags=[tracing.TAG]) as span:
-            span.update(method=request.method, path=path)
+        with tracing.observe(f"{request.method} {route}", tags=[tracing.TAG]) as span:
+            span.update(method=request.method, route=route)
             try:
                 response = await call_next(request)
             except Exception as exc:

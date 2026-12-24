@@ -41,9 +41,17 @@ def client() -> Any:
                 try:
                     # Shown as the service in Langfuse; override with OTEL_SERVICE_NAME.
                     os.environ.setdefault("OTEL_SERVICE_NAME", TAG)
-                    from langfuse import get_client
+                    from langfuse import Langfuse
+                    from langfuse.span_filter import is_langfuse_span
+                    from opentelemetry.sdk.trace import TracerProvider
 
-                    _client = get_client()
+                    # A private TracerProvider (never the global one) and a
+                    # strict filter: only spans this module creates are
+                    # exported. Third-party OpenTelemetry instrumentation
+                    # (e.g. opentelemetry.instrumentation.groq, which records
+                    # prompts and completions) can never reach Langfuse.
+                    _client = Langfuse(tracer_provider=TracerProvider(),
+                                       should_export_span=is_langfuse_span)
                 except Exception:
                     log.warning("Langfuse unavailable; tracing disabled")
                     _client = None
@@ -54,8 +62,82 @@ def client() -> Any:
 def reset() -> None:
     """Forget the client (tests, or after changing the environment)."""
     global _client, _initialized
+    # No shutdown here: the SDK shares one resource manager per public key,
+    # and shutting it down would stop the workers a new client reuses.
     with _lock:
         _client, _initialized = None, False
+
+
+def _apply(span: Any, kind: str, fields: dict[str, Any]) -> None:
+    """Send collected fields: usage/level/name as such, the rest as metadata."""
+    if span is None:
+        return
+    try:
+        update: dict[str, Any] = {}
+        usage = fields.pop("usage", None)
+        level = fields.pop("level", None)
+        name = fields.pop("name", None)
+        if usage and kind == "generation":
+            update["usage_details"] = usage
+        if level:
+            update["level"] = level
+        if name:
+            update["name"] = name
+        update["metadata"] = fields
+        span.update(**update)
+    except Exception:
+        log.warning("Trace update unavailable")
+
+
+class Observation:
+    """A manually ended observation, for work that outlives a ``with`` block
+    (a streamed answer). Collect fields with ``update``; ``end`` sends them.
+    Every method is a no-op when tracing is off, and never raises."""
+
+    def __init__(self, span: Any, kind: str) -> None:
+        self._span, self._kind, self._done = span, kind, False
+        self.fields: dict[str, Any] = {}
+
+    def update(self, **fields: Any) -> None:
+        self.fields.update(fields)
+
+    def child(self, name: str, kind: str = "span", *, model: str | None = None) -> Observation:
+        span = None
+        if self._span is not None:
+            try:
+                kwargs: dict[str, Any] = {"name": name, "as_type": kind}
+                if model and kind == "generation":
+                    kwargs["model"] = model
+                span = self._span.start_observation(**kwargs)
+            except Exception:
+                log.warning("Trace initialization unavailable")
+        return Observation(span, kind)
+
+    def end(self) -> None:
+        if self._done:
+            return
+        self._done = True
+        _apply(self._span, self._kind, dict(self.fields))
+        if self._span is not None:
+            try:
+                self._span.end()
+            except Exception:
+                log.warning("Trace close unavailable")
+
+
+def start(name: str, kind: str = "span", *, model: str | None = None) -> Observation:
+    """Start an observation under the current one; call ``end()`` when done."""
+    lf = client()
+    span = None
+    if lf is not None:
+        try:
+            kwargs: dict[str, Any] = {"name": name, "as_type": kind}
+            if model and kind == "generation":
+                kwargs["model"] = model
+            span = lf.start_observation(**kwargs)
+        except Exception:
+            log.warning("Trace initialization unavailable")
+    return Observation(span, kind)
 
 
 @contextmanager
@@ -88,18 +170,7 @@ def observe(name: str, kind: str = "span", *, model: str | None = None,
         yield fields
     finally:
         try:
-            if span is not None:
-                update: dict[str, Any] = {}
-                usage = fields.pop("usage", None)
-                level = fields.pop("level", None)
-                if usage and kind == "generation":
-                    update["usage_details"] = usage
-                if level:
-                    update["level"] = level
-                update["metadata"] = fields
-                span.update(**update)
-        except Exception:
-            log.warning("Trace update unavailable")
+            _apply(span, kind, fields)
         finally:
             try:
                 stack.close()
