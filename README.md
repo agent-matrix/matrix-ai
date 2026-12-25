@@ -334,7 +334,8 @@ LANGFUSE_BASE_URL=https://us.cloud.langfuse.com   # EU: https://cloud.langfuse.c
 * **One trace per request**, named after the route template (`POST /v1/chat`, `/v1/plan`, `/v2/deliberate`, …; unknown paths are `unmatched`), tagged `matrix-ai`. Health checks and docs are not traced.
 * **Model calls nest under it:** `llm.cascade` with one generation per provider attempt (`llm.groq`, `llm.gemini`, `llm.router`), plus `llm.matrixllm` for deliberation. Each records provider, model, attempt, latency, token usage when the provider returns it, and the error class on failure (level `ERROR`).
 * **Streams:** a streamed answer's trace stays open until the stream ends and records whether it completed, failed (error class) or was cancelled.
-* **Privacy:** only operational fields are sent. Prompts, answers, error messages, raw paths and query strings never are, the same rule as `widget_server`. Langfuse runs on its own OpenTelemetry provider with a strict filter, so spans from other OpenTelemetry instrumentation (which can record prompts) are never exported.
+* **Questions and answers:** sent only with `LANGFUSE_STORE_TEXT=true`, to learn what people look for. Keys, passwords, email addresses and long numbers are removed first, as far as patterns can find them, and the chat page tells visitors that chats are saved. People may still type personal data: keep access to the Langfuse project limited and set its data retention.
+* **Privacy:** everything else is operational fields only. System prompts, retrieved context, error messages, raw paths and query strings are never sent. Langfuse runs on its own OpenTelemetry provider with a strict filter, so spans from other OpenTelemetry instrumentation (which can record prompts) are never exported.
 * **Safe by default:** without the keys nothing is sent and nothing changes, and a Langfuse outage can never fail a request. The service name defaults to `matrix-ai` (`OTEL_SERVICE_NAME` overrides it).
 
 ---

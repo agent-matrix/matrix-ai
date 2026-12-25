@@ -194,10 +194,12 @@ def create_app() -> FastAPI:
         route = _route_template(app, request.scope)
         t0 = time.time()
         name = _NAMES.get(f"{request.method} {route}")
-        with tracing.observe(name or f"{request.method} {route}", tags=[tracing.TAG]) as span:
+        with tracing.request(name or f"{request.method} {route}", [tracing.TAG]) as span:
             span.update(method=request.method, route=route)
             if name:
                 span.update(input=tracing.NOT_STORED, output=tracing.NOT_STORED)
+                # The Matrix OS dashboard records its own chats, and sends its context with the question.
+                span.private = request.headers.get("user-agent", "").startswith("matrix-os-dashboard/")
             try:
                 response = await call_next(request)
             except Exception as exc:
@@ -206,7 +208,7 @@ def create_app() -> FastAPI:
                 raise
             span.update(status_code=response.status_code, latency_ms=round((time.time() - t0) * 1000))
             if response.status_code >= 500:
-                span["level"] = "ERROR"
+                span.update(level="ERROR")
             return response
 
     # Core routers

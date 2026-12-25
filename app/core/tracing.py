@@ -5,23 +5,51 @@ langfuse package is installed); then every request and every model call is
 sent to Langfuse (LANGFUSE_BASE_URL, e.g. https://cloud.langfuse.com for EU).
 
 Privacy, same rule as widget_server: only operational fields are traced
-(route, provider, model, latency, token usage, error class, sizes). Prompts,
-answers and error messages are never sent. Tracing can never break a request:
+(route, provider, model, latency, token usage, error class, sizes). System
+prompts, retrieved context and error messages are never sent. The visitor's
+question and the answer are sent only when LANGFUSE_STORE_TEXT is true, without
+keys, passwords, email addresses and long numbers; the chat page then says so. Tracing can never break a request:
 every SDK call is guarded.
 """
 from __future__ import annotations
 
 import logging
 import os
+import re
 import threading
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from typing import Any
 
 log = logging.getLogger(__name__)
 
 TAG = "matrix-ai"
 NOT_STORED = "Text is not stored"   # shown in Langfuse in place of question and answer
+
+# Never stored, wherever the text goes: keys, passwords and ways to reach a person.
+_SECRETS = [(re.compile(p, re.I | re.S), r) for p, r in (
+    (r"-----BEGIN [^-]*PRIVATE KEY-----.*?(-----END [^-]*-----|$)", "[key]"),
+    (r"\b(gh[pousr]_|github_pat_|hf_|sk-|pk-|xox[abprs]-|glpat-|AKIA|AIza|eyJ)[\w.+/=-]{8,}", "[key]"),
+    (r"(://[^\s:/@]+:)[^\s@/]+@", r"\1[password]@"),
+    (r"(\bbearer\s+)[\w.+/=-]{8,}", r"\1[key]"),
+    (r"((?:password|passwd|passphrase|pwd|contraseña)[\"']?\s*(?:is|es|è|[:=])\s*[\"']?)[^\s\"',;]+", r"\1[password]"),
+    (r"((?:secret|token|key)[\"']?\s*[:=]\s*[\"']?)[^\s\"',;]{6,}", r"\1[key]"),
+    (r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+", "[email]"),
+    (r"(?<![\w.])(?!(?:19|20)\d\d-\d\d-\d\d)\+?\d(?:[ ().-]?\d){8,18}(?![\w.])", "[number]"),
+    (r"\b(?=[\w+/=-]*\d)(?=[\w+/=-]*[a-z])[\w+/=-]{32,}", "[key]"),
+)]
+
+
+def shown(text: str) -> str:
+    """What Langfuse gets for a question or an answer."""
+    if os.getenv("LANGFUSE_STORE_TEXT", "").strip().lower() not in ("1", "true", "yes"):
+        return NOT_STORED
+    text = text[:20_000]
+    for pattern, replacement in _SECRETS:
+        text = pattern.sub(replacement, text)
+    return text[:4000]
+
 _client: Any = None
 _initialized = False
 _lock = threading.Lock()
@@ -180,6 +208,50 @@ def observe(name: str, kind: str = "span", *, model: str | None = None,
                 stack.close()
             except Exception:
                 log.warning("Trace close unavailable")
+
+
+class Request(Observation):
+    """The trace of one API request. A streamed answer ends it later (see defer)."""
+    deferred = private = False
+
+
+_request: ContextVar[Request | None] = ContextVar("matrix_ai_request", default=None)
+
+
+@contextmanager
+def request(name: str, tags: list) -> Iterator[Request]:
+    lf, stack, span = client(), ExitStack(), None
+    try:
+        if lf is not None:
+            span = stack.enter_context(lf.start_as_current_observation(name=name, as_type="span", end_on_exit=False))
+            from langfuse import propagate_attributes
+
+            stack.enter_context(propagate_attributes(tags=list(tags)))
+    except Exception:
+        log.warning("Trace initialization unavailable")
+    trace = Request(span, "span")
+    token = _request.set(trace)
+    try:
+        yield trace
+    finally:
+        _request.reset(token)
+        try:
+            stack.close()
+        except Exception:
+            log.warning("Trace close unavailable")
+        if not trace.deferred:
+            trace.end()
+
+
+def chat_text(question: str, answer: str | None = None, trace: Request | None = None) -> Request | None:
+    """Put question and answer on the request's trace; returns it for the end of a stream."""
+    trace = trace or _request.get()
+    if trace is not None:
+        show = (lambda _t: NOT_STORED) if trace.private else shown
+        trace.update(input=show(question))
+        if answer is not None:
+            trace.update(output=show(answer))
+    return trace
 
 
 def flush() -> None:
