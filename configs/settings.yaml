@@ -1,14 +1,10 @@
 model:
-  # HF router defaults (used at the last step)
-  name: "HuggingFaceH4/zephyr-7b-beta"
-  fallback: "mistralai/Mistral-7B-Instruct-v0.2"
-  provider: "featherless-ai"
-  max_new_tokens: 256
+  # No model names: the best current model of each provider is chosen at run
+  # time (app/core/inference/model_catalog.py).
+  allow_premium: false  # true: also Gemini classes above Flash (paid)
+  max_price: 1.0        # HF Router: most USD per million output tokens
+  max_new_tokens: 1024  # includes the tokens a model spends on reasoning
   temperature: 0.2
-
-  # Provider-specific defaults (free-tier friendly)
-  groq_model: "llama-3.1-8b-instant"
-  gemini_model: "gemini-2.5-flash"
 
 # Try providers in this order
 provider_order:
@@ -21,7 +17,8 @@ chat_backend: "multi"
 chat_stream: true
 
 limits:
-  rate_per_min: 60
+  rate_per_min: 60          # per client address and path
+  total_model_calls_per_min: 120  # all clients together, on the endpoints that call a model
   cache_size: 256
 
 rag:

@@ -18,6 +18,6 @@ V2 deliberation uses MatrixLLM's OpenAI-compatible gateway through:
 
 - `MATRIX_LLM_BASE_URL`
 - `MATRIX_LLM_API_KEY`
-- `MATRIX_LLM_MODEL`
+- `MATRIX_LLM_MODEL` (optional pin; by default the best model the gateway lists)
 
 This removes provider-specific routing from the new reasoning path.

@@ -8,11 +8,11 @@ import asyncio
 from typing import Callable, Optional
 
 from anyio import EndOfStream
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.responses import Response, JSONResponse
 from starlette.middleware.gzip import GZipMiddleware
-from starlette.exceptions import ClientDisconnect 
+from starlette.requests import ClientDisconnect
 
 # Optional: python-json-logger for structured logs; fallback to a minimal JSON formatter.
 try:
@@ -60,7 +60,43 @@ if not _logger.handlers:
 
 _rate_limiter = RateLimiter()
 _SSE_PATH_SUFFIXES = ("/chat/stream", "/v1/chat/stream")
-_HEALTH_PATHS = ("/health", "/livez", "/readyz")
+_HEALTH_PATHS = ("/health", "/healthz", "/livez", "/readyz")
+_MAX_BODY_BYTES = 64 * 1024
+
+
+class BodyLimitMiddleware:
+    """Refuse request bodies over the limit with 413.
+
+    Counts the bytes received, because Content-Length may be missing.
+    """
+
+    def __init__(self, app, max_bytes: int = _MAX_BODY_BYTES) -> None:
+        self.app, self.max_bytes = app, max_bytes
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope["method"] in ("GET", "HEAD", "OPTIONS"):
+            return await self.app(scope, receive, send)
+        body, more = b"", True
+        while more:
+            message = await receive()
+            if message["type"] != "http.request":
+                return  # the client left before sending its request
+            body += message.get("body", b"")
+            more = message.get("more_body", False)
+            if len(body) > self.max_bytes:
+                response = JSONResponse({"detail": "Request body too large"}, status_code=413)
+                return await response(scope, receive, send)
+        sent = False
+
+        async def replay():
+            nonlocal sent
+            if sent:
+                return await receive()
+            sent = True
+            return {"type": "http.request", "body": body, "more_body": False}
+
+        await self.app(scope, replay, send)
+
 
 def _client_ip(request: Request) -> str:
     xff = request.headers.get("x-forwarded-for")
@@ -68,8 +104,18 @@ def _client_ip(request: Request) -> str:
         return xff.split(",")[0].strip()
     return request.client.host if request.client else "unknown"
 
+def charge_model_call() -> None:
+    """Count one request against the total of all clients, or refuse it.
+
+    That total holds even when a client fakes its address. Handlers call this
+    after validation, so requests that never reach a model do not use it up.
+    """
+    if not _rate_limiter.allow("*", "models", get_settings().limits.total_model_calls_per_min):
+        _logger.warning("429 Too Many Requests: total model calls")
+        raise HTTPException(status_code=429, detail="Too Many Requests", headers={"Retry-After": "60"})
+
 def _is_sse(request: Request, response: Optional[Response] = None) -> bool:
-    path = request.url.path
+    path = request.scope["path"]
     if path.endswith(_SSE_PATH_SUFFIXES):
         return True
     if response is not None:
@@ -80,22 +126,15 @@ def _is_sse(request: Request, response: Optional[Response] = None) -> bool:
     return "text/event-stream" in accept
 
 def attach_middlewares(app: FastAPI) -> None:
+    app.add_middleware(BodyLimitMiddleware)
     app.add_middleware(GZipMiddleware, minimum_size=512)
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=["*"],
-        allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
-        expose_headers=["X-Trace-Id", "X-Process-Time-Ms", "Server-Timing"],
-    )
 
     @app.middleware("http")
     async def rate_limit_and_log_middleware(request: Request, call_next: Callable):
         add_trace_id(request)
         trace_id = getattr(request.state, "trace_id", "N/A")
 
-        path = request.url.path
+        path = request.scope["path"]  # request.url is built from the Host header
         method = request.method
         ua = request.headers.get("user-agent", "-")
         ip = _client_ip(request)
@@ -109,13 +148,13 @@ def attach_middlewares(app: FastAPI) -> None:
             return response
 
         settings = get_settings()
-        if not _rate_limiter.allow(ip, path, settings.limits.rate_per_min):
+        if not _rate_limiter.allow(ip, path.rstrip("/"), settings.limits.rate_per_min):
             _logger.warning(
                 "429 Too Many Requests from %s on %s",
                 ip, path, extra={"trace_id": trace_id},
             )
             return JSONResponse({"detail": "Too Many Requests"}, status_code=429,
-                                headers={"X-Trace-Id": str(trace_id)})
+                                headers={"X-Trace-Id": str(trace_id), "Retry-After": "60"})
 
         t0 = time.time()
         try:
@@ -189,3 +228,14 @@ def attach_middlewares(app: FastAPI) -> None:
             extra={"trace_id": trace_id},
         )
         return response
+
+    # Added after the limiter, so it wraps it: preflights are not counted and
+    # browsers can read a 429.
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_credentials=False,  # any origin may call, so never with cookies
+        allow_methods=["*"],
+        allow_headers=["*"],
+        expose_headers=["X-Trace-Id", "X-Process-Time-Ms", "Server-Timing", "Retry-After"],
+    )
