@@ -27,6 +27,15 @@ SYSTEM_PROMPT = (
     "Do NOT ask me questions unless I explicitly asked you to. Do NOT repeat yourself.\n"
 )
 
+# style="full": a chat window that shows Markdown, such as the Matrix OS dashboard
+FULL_PROMPT = (
+    "You are Matrix AI, a helpful assistant for developers and for the Matrix EcoSystem.\n"
+    "Answer in Markdown. Put every command and all code in fenced code blocks, each command on its own line.\n"
+    "Be as brief as the question allows. Say so when you are not sure.\n"
+    "Before a command that deletes data or stops a service, say what it does.\n"
+)
+FULL_MAX_NEW_TOKENS = 2048
+
 # Hard stops if the model tries to start a new question/role header
 STOP_SEQS: List[str] = [
     "\nQuestion:", "Question:", "\nQ:", "Q:",
@@ -323,6 +332,19 @@ class ChatService:
         # Post-process for brevity and cleanliness
         text = _strip_labels(_squash_repetition(text, max_sentences=4, sim_threshold=0.88))
         return text, sources
+
+    def full_answer(self, query: str) -> Tuple[str, List[str]]:
+        """A complete Markdown answer: no sentence limit and no whitespace clean-up."""
+        ctx, sources = self._retrieve_best(query)
+        if ctx:
+            query = f"{query}\n\nThis may help. Ignore it if it does not fit the question:\n{ctx}"
+        text = self.client.chat(
+            [{"role": "system", "content": FULL_PROMPT}, {"role": "user", "content": query}],
+            temperature=self.settings.model.temperature,
+            max_new_tokens=max(FULL_MAX_NEW_TOKENS, self.settings.model.max_new_tokens),
+            stream=False,
+        )
+        return text.strip(), sources
 
     # ---------- Stream ----------
     def stream_answer(self, query: str) -> Iterable[str]:
