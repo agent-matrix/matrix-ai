@@ -4,19 +4,24 @@ from pydantic import BaseModel, AnyHttpUrl, AliasChoices, Field
 from typing import Optional, List
 
 class ModelCfg(BaseModel):
-    # HF Router defaults (used when we reach the router)
-    name: str = "HuggingFaceH4/zephyr-7b-beta"
-    fallback: str = "mistralai/Mistral-7B-Instruct-v0.2"
-    max_new_tokens: int = 256
-    temperature: float = 0.2
-    provider: Optional[str] = None  # HF Router provider tag (e.g., "featherless-ai")
+    # Models are chosen at run time (app/core/inference/model_catalog.py).
+    # A name here is an optional pin that is tried before the chosen ones.
+    name: Optional[str] = None       # HF Router
+    fallback: Optional[str] = None   # HF Router, second pin
+    provider: Optional[str] = None   # HF Router host added to the pins
+    groq_model: Optional[str] = None
+    gemini_model: Optional[str] = None
 
-    # New: provider-specific default models
-    groq_model: str = "llama-3.1-8b-instant"
-    gemini_model: str = "gemini-2.5-flash"
+    allow_premium: bool = False  # Gemini classes above Flash
+    max_price: float = 1.0       # HF Router, USD per million output tokens
+
+    max_new_tokens: int = 1024  # includes the tokens a model spends on reasoning
+    temperature: float = 0.2
 
 class LimitsCfg(BaseModel):
     rate_per_min: int = 60
+    # All clients together: a client can fake its address, not this count.
+    total_model_calls_per_min: int = 120
     cache_size: int = 256
 
 class RagCfg(BaseModel):
@@ -68,6 +73,8 @@ class Settings(BaseModel):
             settings.security.admin_token = os.environ["ADMIN_TOKEN"]
         if "RATE_LIMITS" in os.environ:
             settings.limits.rate_per_min = int(os.environ["RATE_LIMITS"])
+        if "MODEL_CALLS_PER_MIN" in os.environ:
+            settings.limits.total_model_calls_per_min = int(os.environ["MODEL_CALLS_PER_MIN"])
         if "HF_CHAT_BACKEND" in os.environ:
             settings.chat_backend = os.environ["HF_CHAT_BACKEND"].strip().lower()
         if "CHAT_STREAM" in os.environ:
@@ -78,6 +85,10 @@ class Settings(BaseModel):
             settings.model.groq_model = os.environ["GROQ_MODEL"]
         if "GEMINI_MODEL" in os.environ:
             settings.model.gemini_model = os.environ["GEMINI_MODEL"]
+        if "ALLOW_PREMIUM_MODELS" in os.environ:
+            settings.model.allow_premium = os.environ["ALLOW_PREMIUM_MODELS"].lower() in ("1", "true", "yes", "on")
+        if "MODEL_MAX_PRICE" in os.environ:
+            settings.model.max_price = float(os.environ["MODEL_MAX_PRICE"])
         if "PROVIDER_ORDER" in os.environ:
             settings.provider_order = [p.strip().lower() for p in os.environ["PROVIDER_ORDER"].split(",") if p.strip()]
 

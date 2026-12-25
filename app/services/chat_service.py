@@ -371,3 +371,18 @@ class ChatService:
             final = _strip_labels(_squash_repetition(buf, max_sentences=4, sim_threshold=0.88)).strip()
             if final and final != emitted:
                 yield final[len(emitted):]
+            raise  # the caller must not present a cut-off answer as complete
+
+
+_service_instance: Optional[ChatService] = None
+_service_lock = threading.Lock()
+
+
+def get_chat_service(settings: Settings) -> ChatService:
+    """The process-wide service. Building one loads the re-ranker model and
+    opens provider clients, far too slow to repeat for every question."""
+    global _service_instance
+    with _service_lock:
+        if _service_instance is None:
+            _service_instance = ChatService(settings)
+        return _service_instance

@@ -7,6 +7,7 @@ import time
 from contextlib import asynccontextmanager
 from typing import Any, Dict
 
+from starlette.concurrency import run_in_threadpool
 from fastapi import FastAPI
 from fastapi.responses import RedirectResponse
 
@@ -65,22 +66,15 @@ _load_env_file([".env", "configs/.env", ".env.local", "configs/.env.local"])
 
 
 # ---- RAG bootstrap & warm-up ----
+from .core import tracing
 from .deps import get_settings
-from .services.chat_service import get_retriever
+from .services.chat_service import get_chat_service, get_retriever
 from .core.rag.build import ensure_kb
 
 
 # ---- Middlewares ----
-try:
-    from .middleware import attach_middlewares  # singular
-except Exception:
-    try:
-        from .middlewares import attach_middlewares  # plural
-    except Exception:
-        def attach_middlewares(app: FastAPI) -> None:  # no-op fallback
-            logging.getLogger("uvicorn.error").warning(
-                "attach_middlewares not found; continuing without custom middlewares."
-            )
+# No fallback: a service without its limits must fail to start, not run open.
+from .middleware import attach_middlewares
 
 
 # ---- Routers ----
@@ -101,6 +95,23 @@ TAGS_METADATA = [
     {"name": "Chat", "description": "Lightweight RAG/Q&A about Matrix System (/v1/chat)."},
     {"name": "UI", "description": "Minimal web UI (Home, Chat, Dev) if enabled."},
 ]
+
+
+_UNTRACED = ("/health", "/healthz", "/ready", "/docs", "/redoc", "/openapi.json", "/static", "/favicon")
+
+
+def _route_template(app, scope) -> str:
+    """The matched route's path template, or "unmatched" (never the raw path)."""
+    from starlette.routing import Match
+
+    for r in app.router.routes:
+        try:
+            match, _ = r.matches(scope)
+        except Exception:
+            continue
+        if match == Match.FULL:
+            return getattr(r, "path", None) or "unmatched"
+    return "unmatched"
 
 
 @asynccontextmanager
@@ -128,6 +139,12 @@ async def lifespan(app: FastAPI):
     get_retriever(get_settings())
     logger.info("RAG retriever is ready.")
 
+    # Build the chat service now so the first visitor does not wait for it.
+    try:
+        await run_in_threadpool(get_chat_service, get_settings())
+    except Exception as e:
+        logger.warning("Chat service warm-up failed (%s); retrying on first use.", e)
+
     # 3) Boot log
     hf_token_present = bool(os.getenv("HF_TOKEN"))
     logger.info(
@@ -137,9 +154,12 @@ async def lifespan(app: FastAPI):
         "yes" if hf_token_present else "no",
     )
 
+    logger.info("Langfuse tracing: %s", "on" if tracing.client() is not None else "off")
+
     try:
         yield
     finally:
+        tracing.flush()
         uptime = time.time() - getattr(app.state, "started_at", time.time())
         logger.info("matrix-ai shutting down (uptime=%.2fs)", uptime)
 
@@ -157,6 +177,30 @@ def create_app() -> FastAPI:
 
     # Middlewares (gzip, CORS, rate-limit, req-logs, etc.)
     attach_middlewares(app)
+
+    @app.middleware("http")
+    async def _langfuse_request_trace(request, call_next):
+        # One trace per API request; model calls nest under it. Path only
+        # (never the query string or body); health and docs are not traced.
+        path = request.scope["path"]
+        if tracing.client() is None or path.startswith(_UNTRACED):
+            return await call_next(request)
+        # Name the trace after the route template (/v1/plan, /items/{id}),
+        # never the raw path, which may carry user-controlled text.
+        route = _route_template(app, request.scope)
+        t0 = time.time()
+        with tracing.observe(f"{request.method} {route}", tags=[tracing.TAG]) as span:
+            span.update(method=request.method, route=route)
+            try:
+                response = await call_next(request)
+            except Exception as exc:
+                span.update(status_code=500, error_type=type(exc).__name__, level="ERROR",
+                            latency_ms=round((time.time() - t0) * 1000))
+                raise
+            span.update(status_code=response.status_code, latency_ms=round((time.time() - t0) * 1000))
+            if response.status_code >= 500:
+                span["level"] = "ERROR"
+            return response
 
     # Core routers
     app.include_router(health.router, tags=["Health"])

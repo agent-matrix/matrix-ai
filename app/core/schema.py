@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Optional, List, Literal
+from typing import Annotated, Optional, List, Literal
 from pydantic import BaseModel, Field, ConfigDict
 
 # ---------------------------
@@ -28,13 +28,13 @@ class PlanContext(BaseModel):
     model_config = ConfigDict(extra="allow")
 
     # Common identifiers
-    app_id: Optional[str] = None
-    entity_uid: Optional[str] = None
+    app_id: Optional[str] = Field(default=None, max_length=512)
+    entity_uid: Optional[str] = Field(default=None, max_length=512)
 
     # Known structured bits
-    symptoms: Optional[List[str]] = None
-    lkg: Optional[str] = None
-    lkg_version: Optional[str] = None
+    symptoms: Optional[List[Annotated[str, Field(max_length=2000)]]] = Field(default=None, max_length=50)
+    lkg: Optional[str] = Field(default=None, max_length=512)
+    lkg_version: Optional[str] = Field(default=None, max_length=512)
     health: Optional[Health] = None
     recent_checks: Optional[List[RecentCheck]] = None
 

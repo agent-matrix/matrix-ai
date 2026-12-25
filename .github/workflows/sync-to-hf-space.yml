@@ -1,17 +1,39 @@
 # .github/workflows/sync-to-hf-space.yml
-name: Sync to Hugging Face Space (matrix-ai)
+name: Test and sync to Hugging Face Space (matrix-ai)
 
 on:
   push:
-    branches: ["main", "master"]
+    branches: ["main", "master", "ultimate"]
+  pull_request:
   workflow_dispatch: {}  # optional manual run
 
+permissions:
+  contents: read
+
+# One push is tested and deployed before the next one starts, so an older
+# commit cannot overwrite a newer one.
+concurrency:
+  group: hf-space-sync-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
-  sync-to-hub:
+  test:
     runs-on: ubuntu-latest
-    concurrency:
-      group: hf-space-sync-matrix-ai
-      cancel-in-progress: false
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+      - run: pip install -r requirements.txt
+      - run: python -m pytest -q tests
+
+  # Only a tested main branch reaches the live Space.
+  sync-to-hub:
+    needs: test
+    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
 
     # Hard-wire your Space coordinates here
     env:

@@ -98,10 +98,9 @@
       const live = append('bot','');
       const caret = document.createElement('span'); caret.className='caret'; live.bubble.appendChild(caret);
 
-      let gotChunk = false, finished = false, streamed = '';
+      let streamed = '';
 
       function onChunk(delta){
-        gotChunk = true;
         streamed += delta || '';
         try { live.bubble.removeChild(caret); } catch {}
         live.bubble.textContent = streamed;
@@ -109,19 +108,11 @@
         messagesEl.scrollTop = messagesEl.scrollHeight;
       }
       function finalize(text){
-        finished = true;
         try { live.bubble.removeChild(caret); } catch {}
         live.bubble.textContent = text;
         history.push({role:'bot',text,ts:Date.now()}); saveHistory(history); render(history);
         sendBtn.disabled=false;
       }
-
-      // -------- Strategy A: SSE via EventSource --------
-      const sseUrl = window.location.origin.replace(/\/+$/,'') + '/v1/chat/stream?ts=' + Date.now() + '&query=' + encodeURIComponent(q);
-      let es = null;
-      let fallbackTimer = null;
-
-      function closeES(){ try { es && es.close(); } catch {} es = null; }
 
       async function doNonStream() {
         try{
@@ -138,13 +129,20 @@
       }
 
       async function doFetchStream() {
+        let accepted = false;
         try {
           const resp = await fetch('/v1/chat/stream', {
             method: 'POST',
             headers: {'content-type': 'application/json'},
             body: JSON.stringify({query:q})
           });
-          if (!resp.ok || !resp.body) throw new Error('stream HTTP ' + resp.status);
+          if (!resp.ok) {
+            finalize(resp.status === 429 ? 'Too many questions right now. Please try again in a minute.'
+                   : resp.status === 422 || resp.status === 413 ? 'Your question is too long (4,000 characters at most).'
+                   : 'The assistant is temporarily unavailable.');
+            return;
+          }
+          accepted = true;
           const reader = resp.body.getReader();
           const decoder = new TextDecoder('utf-8');
           let buf = '';
@@ -158,54 +156,23 @@
               if (!line.startsWith('data:')) continue;
               const data = line.slice(5).trim();
               if (data === '[DONE]') { finalize(streamed); return; }
-              try {
-                const obj = JSON.parse(data);
-                if (obj.error) { finalize('Error: ' + obj.error); return; }
-                if ('delta' in obj) onChunk(obj.delta || '');
-              } catch {
-                onChunk(data);
-              }
+              let obj = null;
+              try { obj = JSON.parse(data); } catch {}
+              if (!obj || typeof obj !== 'object') continue;
+              if (obj.error) { finalize('Error: ' + obj.error); return; }
+              if ('delta' in obj) onChunk(obj.delta || '');
             }
           }
           finalize(streamed);
         } catch (err) {
-          // last fallback: non-stream
-          await doNonStream();
+          // Ask again only if the server never took the question: every
+          // request is a paid model call.
+          if (accepted) finalize(streamed || 'The connection was interrupted.');
+          else await doNonStream();
         }
       }
 
-      function startSSE() {
-        if (!window.EventSource) { doFetchStream(); return; }
-        es = new EventSource(sseUrl);
-        fallbackTimer = setTimeout(() => {
-          if (!gotChunk && !finished) {
-            closeES();
-            doFetchStream();
-          }
-        }, 1500);
-
-        es.onmessage = (ev) => {
-          if (!ev.data) return;
-          if (ev.data === "[DONE]") {
-            clearTimeout(fallbackTimer); closeES(); finalize(streamed); return;
-          }
-          try {
-            const obj = JSON.parse(ev.data);
-            if (obj.error) { clearTimeout(fallbackTimer); closeES(); finalize('Error: ' + obj.error); return; }
-            if ('delta' in obj) onChunk(obj.delta || '');
-          } catch {
-            onChunk(ev.data);
-          }
-        };
-        es.onerror = () => {
-          if (!gotChunk && !finished) {
-            clearTimeout(fallbackTimer);
-            closeES();
-            doFetchStream();
-          }
-        };
-      }
-      startSSE();
+      doFetchStream();
     });
   })();
   </script>

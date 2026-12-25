@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -7,10 +8,12 @@ from pydantic import BaseModel
 
 from ..deps import get_settings
 from ..core.config import Settings
+from ..middleware import charge_model_call
 from ..core.schema import PlanRequest, PlanResponse
 from ..services.plan_service import generate_plan
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
 
 class PlanRequestIn(BaseModel):
@@ -49,8 +52,10 @@ async def v1_plan(req_in: PlanRequestIn, settings: Settings = Depends(get_settin
         # Return a clear validation error rather than generic 500
         raise HTTPException(status_code=422, detail=f"Invalid plan payload: {e}")
 
+    charge_model_call()
     try:
         return await generate_plan(req, settings=settings)
-    except Exception as e:
-        # Surface inference/backend errors as 503 (service unavailable)
-        raise HTTPException(status_code=503, detail=f"Inference service failed: {e}")
+    except Exception:
+        # Surface inference/backend errors as 503; the details stay in the log
+        logger.exception("Plan generation failed")
+        raise HTTPException(status_code=503, detail="The planner is temporarily unavailable.")
