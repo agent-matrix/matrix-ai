@@ -60,3 +60,16 @@ def test_context_is_optional_for_the_model():
     system, message = calls[0][0][0]["content"], calls[0][0][-1]["content"]
     assert "small talk" in system and "Ignore it" in system
     assert message.endswith("hello") and "only" not in message
+
+
+def test_a_follow_up_is_searched_with_the_questions_before_it():
+    calls, searched = [], []
+    svc = service(calls)
+    svc._retrieve_best = lambda q: searched.append(q) or ("", [])
+    history = [{"role": "user", "content": "What is MatrixHub?"}, {"role": "assistant", "content": "A hub."}]
+    svc.answer_with_sources("How do I install it?", history)
+    svc.answer_with_sources("What port does Guardian listen on?", history)
+    list(svc.stream_answer("And on Windows?", history))
+    svc.full_answer("And on Windows?", history)
+    assert ["MatrixHub" in q for q in searched] == [True, False, True, True]
+    assert all(c[0][-1]["content"].startswith(("How", "What", "And")) for c in calls)
