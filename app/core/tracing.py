@@ -21,6 +21,7 @@ from typing import Any
 log = logging.getLogger(__name__)
 
 TAG = "matrix-ai"
+NOT_STORED = "Text is not stored"   # shown in Langfuse in place of question and answer
 _client: Any = None
 _initialized = False
 _lock = threading.Lock()
@@ -77,6 +78,9 @@ def _apply(span: Any, kind: str, fields: dict[str, Any]) -> None:
         usage = fields.pop("usage", None)
         level = fields.pop("level", None)
         name = fields.pop("name", None)
+        for key in ("input", "output"):
+            if key in fields:
+                update[key] = fields.pop(key)
         if usage and kind == "generation":
             update["usage_details"] = usage
         if level:

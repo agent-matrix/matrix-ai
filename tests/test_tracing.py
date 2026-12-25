@@ -116,6 +116,9 @@ def test_requests_traced_health_not(collector):
 
         client = TestClient(create_app())  # no lifespan: no KB build
         client.get("/healthz")
+        client.get("/")
+        client.get("/chat")
+        client.post("/v1/chat", json={})
         client.get("/v1/fixture_secret_path?q=fixture_secret_query")
         client.get("/v1/chat/fixture_secret_path_2")
         data = _flushed(received, b"GET unmatched")
@@ -125,6 +128,8 @@ def test_requests_traced_health_not(collector):
     assert b"matrix-ai" in data  # tag
     assert b"fixture_secret_query" not in data  # never the query string
     assert b"/healthz" not in data
+    assert b"GET /chat" not in data and b"GET /" + b"\x12" not in data   # page visits
+    assert b"Matrix AI chat" in data and b"Text is not stored" in data
 
 
 def test_no_keys_no_tracing(collector):

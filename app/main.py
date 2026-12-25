@@ -98,6 +98,9 @@ TAGS_METADATA = [
 
 
 _UNTRACED = ("/health", "/healthz", "/ready", "/docs", "/redoc", "/openapi.json", "/static", "/favicon")
+_PAGES = ("/", "/chat", "/home", "/dev")   # opening a page is no AI activity
+_NAMES = {"POST /v1/chat": "Matrix AI chat", "GET /v1/chat": "Matrix AI chat", "POST /v1/chat/stream": "Matrix AI chat",
+          "GET /v1/chat/stream": "Matrix AI chat", "POST /v1/plan": "Matrix AI plan"}
 
 
 def _route_template(app, scope) -> str:
@@ -183,14 +186,18 @@ def create_app() -> FastAPI:
         # One trace per API request; model calls nest under it. Path only
         # (never the query string or body); health and docs are not traced.
         path = request.scope["path"]
-        if tracing.client() is None or path.startswith(_UNTRACED):
+        if tracing.client() is None or path.startswith(_UNTRACED) or (
+                request.method in ("GET", "HEAD") and path in _PAGES):
             return await call_next(request)
         # Name the trace after the route template (/v1/plan, /items/{id}),
         # never the raw path, which may carry user-controlled text.
         route = _route_template(app, request.scope)
         t0 = time.time()
-        with tracing.observe(f"{request.method} {route}", tags=[tracing.TAG]) as span:
+        name = _NAMES.get(f"{request.method} {route}")
+        with tracing.observe(name or f"{request.method} {route}", tags=[tracing.TAG]) as span:
             span.update(method=request.method, route=route)
+            if name:
+                span.update(input=tracing.NOT_STORED, output=tracing.NOT_STORED)
             try:
                 response = await call_next(request)
             except Exception as exc:

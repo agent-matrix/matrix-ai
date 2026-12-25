@@ -263,6 +263,16 @@ def _build_context_from_docs(docs: List[Dict], query: str, max_blocks: int = 4) 
 # ----------------------------
 # Service
 # ----------------------------
+_FOLLOW_UP = re.compile(r"\b(it|its|that|this|those|these|they|them|there|\w+[aei]r(lo|la|li|le))\b", re.I)
+
+
+def _search_text(query: str, history: Turns) -> str:
+    """What to look up. "How do I install it?" also needs the questions before it."""
+    if not (_FOLLOW_UP.search(query) or len(query.split()) <= 3):
+        return query
+    return "\n".join([*[m["content"][:300] for m in history if m["role"] == "user"][-2:], query])
+
+
 class ChatService:
     """
     High-level Q&A service with optional RAG. Uses the multi-provider ChatClient,
@@ -312,8 +322,8 @@ class ChatService:
         ctx, sources = _build_context_from_docs(top, query, max_blocks=max(3, self.settings.rag.top_k))
         return ctx, sources
 
-    def _augment(self, query: str) -> Tuple[str, List[str]]:
-        ctx, sources = self._retrieve_best(query)
+    def _augment(self, query: str, history: Turns = ()) -> Tuple[str, List[str]]:
+        ctx, sources = self._retrieve_best(_search_text(query, history))
         if ctx:
             user_msg = f"{ctx}\n\nThe user's message:\n{query}"
         else:
@@ -326,7 +336,7 @@ class ChatService:
         Returns a concise answer and the list of source identifiers (if any).
         Uses the cascade in non-streaming mode (always returns a string).
         """
-        user_msg, sources = self._augment(query)
+        user_msg, sources = self._augment(query, history)
         messages = [
             {"role": "system", "content": SYSTEM_PROMPT},
             *history,
@@ -344,7 +354,7 @@ class ChatService:
 
     def full_answer(self, query: str, history: Turns = ()) -> Tuple[str, List[str]]:
         """A complete Markdown answer: no sentence limit and no whitespace clean-up."""
-        ctx, sources = self._retrieve_best(query)
+        ctx, sources = self._retrieve_best(_search_text(query, history))
         if ctx:
             query = f"{ctx}\n\nThe user's message:\n{query}"
         text = self.client.chat(
@@ -361,7 +371,7 @@ class ChatService:
         Yields chunks of text as they are produced.
         On GROQ, this is true token streaming; on Gemini/HF, it may yield once.
         """
-        user_msg, _ = self._augment(query)
+        user_msg, _ = self._augment(query, history)
         messages = [
             {"role": "system", "content": SYSTEM_PROMPT},
             *history,
