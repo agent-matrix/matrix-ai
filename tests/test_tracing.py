@@ -276,3 +276,57 @@ def test_stream_closed_or_dropped_before_first_chunk_is_ended(collector):
     assert meta("llm.streamnever", "error_type") == "Cancelled"
     assert meta("llm.streamdropped", "error_type") == "Incomplete"
     assert sum(1 for n in spans if n == "llm.cascade") >= 1
+
+
+@pytest.mark.parametrize("stored", ["true", ""])
+def test_question_and_answer_only_when_asked_for(collector, monkeypatch, stored):
+    url, received = collector
+    from fastapi.testclient import TestClient
+
+    from app.core import tracing
+    from app.routers import chat as router
+
+    class Service:
+        def answer_with_sources(self, q, history=()):
+            return "fixture_answer_one", []
+
+        def stream_answer(self, q, history=()):
+            yield "fixture_"
+            yield "answer_two"
+
+    monkeypatch.setenv("LANGFUSE_STORE_TEXT", stored)
+    monkeypatch.setattr(router, "get_chat_service", lambda settings: Service())
+    monkeypatch.setattr(router, "charge_model_call", lambda: None)
+    before = len(received)
+    with _langfuse_env(url):
+        tracing.reset()
+        from app.main import create_app
+
+        client = TestClient(create_app())
+        client.post("/v1/chat", json={"query": "fixture_question_one, write to me@example.org"})
+        assert "answer_two" in client.post("/v1/chat/stream", json={"query": "fixture_question_two"}).text
+        client.post("/v1/chat", json={"query": "fixture_dashboard"}, headers={"User-Agent": "matrix-os-dashboard/1.0"})
+        assert ("are saved" in client.get("/chat").text) is bool(stored)
+        _flushed(received, b"fixture_answer_two" if stored else b"Text is not stored", 5)
+        time.sleep(0.5)
+        tracing.flush()
+    tracing.reset()
+    data = b"".join(received[before:])
+    for text in (b"fixture_question_one", b"fixture_answer_one", b"fixture_question_two", b"fixture_answer_two"):
+        assert (text in data) is bool(stored), text
+    assert b"me@example.org" not in data and b"fixture_dashboard" not in data
+
+
+def test_keys_and_addresses_are_removed(monkeypatch):
+    from app.core import tracing
+
+    monkeypatch.setenv("LANGFUSE_STORE_TEXT", "true")
+    for secret in ("hf_" + "a1" * 15, "sk-lf-" + "b2" * 10, "ghp_" + "c3" * 12, "me.you@example.org", "+39 333 123 4567",
+                   "4111 1111 1111 1111", "d4" * 20):
+        assert secret not in tracing.shown(f"use {secret} please"), secret
+    assert "kiwi" not in tracing.shown("my password is kiwi, thanks") + tracing.shown("password=kiwi") + tracing.shown("API_KEY=kiwi99") + tracing.shown("postgres://u:kiwi@h/db")
+    assert "kiwi" not in tracing.shown("-----BEGIN RSA PRIVATE KEY-----\nkiwi")
+    for plain in ("How do I install matrix-cli 0.1.8 on Python 3.12?", "Is port 8080 open on 129.0.0.1?",
+                  "What does mcp-io-github-acme-weather-server do?", "How do I create an API key?", "My token is refused", "Released on 2026-12-25 10:30"):
+        assert tracing.shown(plain) == plain
+    assert len(tracing.shown("word " * 9000)) == 4000

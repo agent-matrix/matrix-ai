@@ -10,6 +10,7 @@
         <button id="clearBtn" type="button" style="background:#0c1d13; color:#7ef7a7; box-shadow:none; border:1px solid var(--border);">Clear</button>
       </div>
     </form>
+    {% if chats_saved() %}<p style="margin:12px 0 0; font-size:13px; opacity:.75;">Questions and answers are saved to improve this service. Please don't share personal data or passwords.</p>{% endif %}
   </div>
 
   <style>

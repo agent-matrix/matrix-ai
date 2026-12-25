@@ -10,6 +10,7 @@ from starlette.concurrency import run_in_threadpool, iterate_in_threadpool
 from starlette.responses import StreamingResponse
 
 from ..deps import get_settings
+from ..core import tracing
 from ..core.config import Settings
 from ..middleware import charge_model_call
 from ..services.chat_service import get_chat_service
@@ -80,6 +81,7 @@ async def chat(req: ChatRequest, settings: Settings = Depends(get_settings)):
         # the first call loads models, and every call blocks: use a thread
         svc = await run_in_threadpool(get_chat_service, settings)
         answer, sources = await run_in_threadpool(svc.full_answer if req.style == "full" else svc.answer_with_sources, text, req.history())
+        tracing.chat_text(text, answer)
         return ChatResponse(answer=answer, sources=sources)
     except PermissionError as e:
         raise HTTPException(status_code=403, detail=str(e))
@@ -94,6 +96,7 @@ async def chat_get(query: str = Query(..., max_length=MAX_QUESTION_CHARS), setti
     try:
         svc = await run_in_threadpool(get_chat_service, settings)
         answer, sources = await run_in_threadpool(svc.answer_with_sources, query)
+        tracing.chat_text(query, answer)
         return ChatResponse(answer=answer, sources=sources)
     except PermissionError as e:
         raise HTTPException(status_code=403, detail=str(e))
@@ -119,7 +122,20 @@ async def chat_stream(query: str = Query(..., max_length=MAX_QUESTION_CHARS), se
 def _stream(query: str, history: List[dict], settings: Settings) -> StreamingResponse:
     charge_model_call()
 
+    trace = tracing.chat_text(query)
+    if trace is not None:
+        trace.deferred = True   # ends with the answer, not with the response headers
+
     def sync_stream() -> Iterator[str]:
+        said: List[str] = []
+        try:
+            yield from _lines(said)
+        finally:
+            if trace is not None:
+                tracing.chat_text(query, "".join(said), trace)
+                trace.end()
+
+    def _lines(said: List[str]) -> Iterator[str]:
         # send anti-buffer padding + ping immediately, as comments: clients
         # read every data line as part of the answer
         yield ":" + (" " * 2048) + "\n\n"
@@ -131,6 +147,7 @@ def _stream(query: str, history: List[dict], settings: Settings) -> StreamingRes
             for token in get_chat_service(settings).stream_answer(query, history):
                 if token:
                     any_tokens = True
+                    said.append(token)
                     yield _sse_line({"delta": token})
             if not any_tokens:
                 yield _sse_line({"delta": ""})
@@ -139,6 +156,8 @@ def _stream(query: str, history: List[dict], settings: Settings) -> StreamingRes
             return
         except Exception:
             logger.exception("Chat stream failed")
+            if trace is not None:
+                trace.update(level="ERROR")
             yield _sse_line({"error": UNAVAILABLE})
 
     headers = {

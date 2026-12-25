@@ -3,10 +3,12 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 import httpx, logging, os, json
 
+from .core import tracing
 from .middleware import _client_ip
 
 router = APIRouter()
 templates = Jinja2Templates(directory="app/templates")
+templates.env.globals["chats_saved"] = lambda: tracing.enabled() and tracing.shown("x") != tracing.NOT_STORED
 logger = logging.getLogger(__name__)
 
 def _self_base_url() -> str:
