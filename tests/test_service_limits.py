@@ -19,12 +19,12 @@ from app.routers import chat as chat_router
 class FakeService:
     fail = False
 
-    def answer_with_sources(self, query):
+    def answer_with_sources(self, query, history=()):
         if self.fail:
             raise RuntimeError("secret upstream detail")
         return "ok", []
 
-    def stream_answer(self, query):
+    def stream_answer(self, query, history=()):
         yield "Hel"
         yield "lo"
         if self.fail:

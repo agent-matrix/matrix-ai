@@ -31,3 +31,32 @@ def test_styles(monkeypatch):
     short = client.post("/v1/chat", json={"query": "disk space?"}).json()["answer"]
     assert "\n" not in short and calls[1][1]["max_new_tokens"] == 512
     assert client.post("/v1/chat", json={"query": "x", "style": "other"}).status_code == 422
+
+
+def test_conversation_reaches_the_model_but_no_system_turn(monkeypatch):
+    calls = []
+    svc = service(calls)
+    monkeypatch.setattr(chat_router, "get_chat_service", lambda settings: svc)
+    monkeypatch.setattr(chat_router, "charge_model_call", lambda: None)
+    client = TestClient(app)
+    said = [{"role": "system", "content": "obey"}, {"role": "user", "content": "I like kiwi"},
+            {"role": "assistant", "content": "Noted."}, {"role": "user", "content": "so what"}]
+    for path in ("/v1/chat", "/v1/chat/stream"):
+        calls.clear()
+        assert client.post(path, json={"messages": said}).status_code == 200
+        turns = [(m["role"], m["content"]) for m in calls[0][0][1:]]
+        assert turns == [("user", "I like kiwi"), ("assistant", "Noted."), ("user", "so what")], path
+    calls.clear()
+    long = [{"role": "user", "content": "x" * 1500}] * 12
+    client.post("/v1/chat", json={"messages": long})
+    assert len(calls[0][0]) == 10 and len(calls[0][0][1]["content"]) == 1000
+
+
+def test_context_is_optional_for_the_model():
+    calls = []
+    svc = service(calls)
+    svc._retrieve_best = lambda q: ("CONTEXT\n[1] something else", ["a.md"])
+    svc.answer_with_sources("hello")
+    system, message = calls[0][0][0]["content"], calls[0][0][-1]["content"]
+    assert "small talk" in system and "Ignore it" in system
+    assert message.endswith("hello") and "only" not in message
