@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
-from typing import Any, Iterator, List, Optional
+from typing import Any, Iterator, List, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
@@ -31,6 +31,7 @@ class ChatRequest(BaseModel):
     question: Optional[str] = None
     prompt: Optional[str] = None
     messages: Optional[List[ChatMessage]] = None
+    style: Literal["short", "full"] = "short"  # full: Markdown, any length
 
     def as_text(self) -> str:
         text = self._question()
@@ -68,7 +69,7 @@ async def chat(req: ChatRequest, settings: Settings = Depends(get_settings)):
     try:
         # the first call loads models, and every call blocks: use a thread
         svc = await run_in_threadpool(get_chat_service, settings)
-        answer, sources = await run_in_threadpool(svc.answer_with_sources, text)
+        answer, sources = await run_in_threadpool(svc.full_answer if req.style == "full" else svc.answer_with_sources, text)
         return ChatResponse(answer=answer, sources=sources)
     except PermissionError as e:
         raise HTTPException(status_code=403, detail=str(e))

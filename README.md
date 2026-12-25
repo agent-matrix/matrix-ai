@@ -15,7 +15,7 @@ It is optimized for **Hugging Face Spaces / Inference Endpoints**, but also runs
 > **Endpoints**
 >
 > * `POST /v1/plan` – internal API for Matrix Guardian: returns a safe JSON plan.
-> * `POST /v1/chat` – Q&A (RAG-assisted) over MatrixHub content; returns a single answer.
+> * `POST /v1/chat` – Q&A (RAG-assisted) over MatrixHub content; returns a single answer. Add `"style": "full"` for a complete Markdown answer.
 > * `GET  /v1/chat/stream` – **SSE** token stream for interactive chat (production-hardened).
 > * `POST /v1/chat/stream` – same as `GET` but with JSON payloads.
 
