@@ -18,6 +18,7 @@ router = APIRouter()
 logger = logging.getLogger(__name__)
 
 MAX_QUESTION_CHARS = 4000
+MAX_TURNS, MAX_TURN_CHARS = 8, 1000   # earlier messages sent to the model
 UNAVAILABLE = "The assistant is temporarily unavailable. Please try again in a moment."
 
 
@@ -38,6 +39,15 @@ class ChatRequest(BaseModel):
         if len(text) > MAX_QUESTION_CHARS:
             raise ValueError(f"The question is longer than {MAX_QUESTION_CHARS} characters")
         return text
+
+    def history(self) -> List[dict]:
+        """What was said before the question. Only user and assistant turns, so nobody can add instructions as "system"."""
+        if self.query or self.question or self.prompt or not self.messages:
+            return []
+        last = max((i for i, m in enumerate(self.messages) if m.role.lower() == "user"), default=0)
+        turns = [{"role": m.role.lower(), "content": m.content[:MAX_TURN_CHARS]} for m in self.messages[:last]
+                 if m.role.lower() in ("user", "assistant") and m.content.strip()]
+        return turns[-MAX_TURNS:]
 
     def _question(self) -> str:
         if self.query:
@@ -69,7 +79,7 @@ async def chat(req: ChatRequest, settings: Settings = Depends(get_settings)):
     try:
         # the first call loads models, and every call blocks: use a thread
         svc = await run_in_threadpool(get_chat_service, settings)
-        answer, sources = await run_in_threadpool(svc.full_answer if req.style == "full" else svc.answer_with_sources, text)
+        answer, sources = await run_in_threadpool(svc.full_answer if req.style == "full" else svc.answer_with_sources, text, req.history())
         return ChatResponse(answer=answer, sources=sources)
     except PermissionError as e:
         raise HTTPException(status_code=403, detail=str(e))
@@ -103,6 +113,10 @@ async def chat_stream(query: str = Query(..., max_length=MAX_QUESTION_CHARS), se
     SSE of token deltas. We iterate the sync streaming client in a threadpool
     so the event loop stays free.
     """
+    return _stream(query, [], settings)
+
+
+def _stream(query: str, history: List[dict], settings: Settings) -> StreamingResponse:
     charge_model_call()
 
     def sync_stream() -> Iterator[str]:
@@ -114,7 +128,7 @@ async def chat_stream(query: str = Query(..., max_length=MAX_QUESTION_CHARS), se
 
         any_tokens = False
         try:
-            for token in get_chat_service(settings).stream_answer(query):
+            for token in get_chat_service(settings).stream_answer(query, history):
                 if token:
                     any_tokens = True
                     yield _sse_line({"delta": token})
@@ -147,4 +161,4 @@ async def chat_stream_post(req: ChatRequest, settings: Settings = Depends(get_se
         q = req.as_text()
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e))
-    return await chat_stream(query=q, settings=settings)
+    return _stream(q, req.history(), settings)

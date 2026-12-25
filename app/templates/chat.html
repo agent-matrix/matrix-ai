@@ -75,9 +75,15 @@
       messagesEl.scrollTop = messagesEl.scrollHeight; return el;
     }
 
+    const WELCOME = 'Hello! I am MATRIX-AI. Ask me anything, for example how to install Matrix CLI or what MatrixHub does.';
+    // The conversation so far, so that a follow-up question makes sense. Notices of this page are not part of it.
+    function conversation(){
+      return history.filter(m=>m.text && !m.notice && (m.role==='user' || (m.text!==WELCOME && !/^(Welcome to MATRIX-AI|I don.t know\.?$|Error: |HTTP \d)/.test(m.text))))
+        .slice(-9).map((m,i,a)=>({role: m.role==='user'?'user':'assistant', content: i===a.length-1 ? m.text : m.text.slice(0,1000)}));
+    }
     let history = loadHistory();
     if(history.length===0){
-      history.push({role:'bot',text:'Welcome to MATRIX-AI. Ask me about Matrix System 1.0, Guardian, or the Hub.',ts:Date.now()});
+      history.push({role:'bot',text:WELCOME,ts:Date.now()});
       saveHistory(history);
     }
     render(history);
@@ -107,16 +113,16 @@
         live.bubble.appendChild(caret);
         messagesEl.scrollTop = messagesEl.scrollHeight;
       }
-      function finalize(text){
+      function finalize(text, notice){
         try { live.bubble.removeChild(caret); } catch {}
         live.bubble.textContent = text;
-        history.push({role:'bot',text,ts:Date.now()}); saveHistory(history); render(history);
+        history.push({role:'bot',text,ts:Date.now(),notice:!!notice}); saveHistory(history); render(history);
         sendBtn.disabled=false;
       }
 
       async function doNonStream() {
         try{
-          const r = await fetch('/v1/chat', {method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify({query:q})});
+          const r = await fetch('/v1/chat', {method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify({messages: conversation()})});
           let answer = '(no answer)';
           if(r.ok){ const data=await r.json(); answer = (data && (data.answer||data.response||JSON.stringify(data)))||answer; }
           else { answer = `HTTP ${r.status}`; }
@@ -134,12 +140,12 @@
           const resp = await fetch('/v1/chat/stream', {
             method: 'POST',
             headers: {'content-type': 'application/json'},
-            body: JSON.stringify({query:q})
+            body: JSON.stringify({messages: conversation()})
           });
           if (!resp.ok) {
             finalize(resp.status === 429 ? 'Too many questions right now. Please try again in a minute.'
                    : resp.status === 422 || resp.status === 413 ? 'Your question is too long (4,000 characters at most).'
-                   : 'The assistant is temporarily unavailable.');
+                   : 'The assistant is temporarily unavailable.', true);
             return;
           }
           accepted = true;
@@ -159,7 +165,7 @@
               let obj = null;
               try { obj = JSON.parse(data); } catch {}
               if (!obj || typeof obj !== 'object') continue;
-              if (obj.error) { finalize('Error: ' + obj.error); return; }
+              if (obj.error) { finalize(obj.error, true); return; }
               if ('delta' in obj) onChunk(obj.delta || '');
             }
           }
@@ -167,7 +173,7 @@
         } catch (err) {
           // Ask again only if the server never took the question: every
           // request is a paid model call.
-          if (accepted) finalize(streamed || 'The connection was interrupted.');
+          if (accepted) finalize(streamed || 'The connection was interrupted.', !streamed);
           else await doNonStream();
         }
       }
