@@ -6,14 +6,15 @@ from typing import Any, Iterator, List, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
-from starlette.concurrency import run_in_threadpool, iterate_in_threadpool
+from starlette.concurrency import iterate_in_threadpool, run_in_threadpool
 from starlette.responses import StreamingResponse
 
-from ..deps import get_settings
 from ..core import tracing
 from ..core.config import Settings
+from ..deps import get_settings
 from ..middleware import charge_model_call
 from ..services.chat_service import get_chat_service
+from ..services.grounding import catalog_answer
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -78,6 +79,9 @@ async def chat(req: ChatRequest, settings: Settings = Depends(get_settings)):
         raise HTTPException(status_code=422, detail=str(e))
     charge_model_call()
     try:
+        if grounded := await catalog_answer(text, settings):
+            tracing.chat_text(text, grounded[0])
+            return ChatResponse(answer=grounded[0], sources=grounded[1])
         # the first call loads models, and every call blocks: use a thread
         svc = await run_in_threadpool(get_chat_service, settings)
         answer, sources = await run_in_threadpool(svc.full_answer if req.style == "full" else svc.answer_with_sources, text, req.history())
@@ -94,6 +98,9 @@ async def chat(req: ChatRequest, settings: Settings = Depends(get_settings)):
 async def chat_get(query: str = Query(..., max_length=MAX_QUESTION_CHARS), settings: Settings = Depends(get_settings)):
     charge_model_call()
     try:
+        if grounded := await catalog_answer(query, settings):
+            tracing.chat_text(query, grounded[0])
+            return ChatResponse(answer=grounded[0], sources=grounded[1])
         svc = await run_in_threadpool(get_chat_service, settings)
         answer, sources = await run_in_threadpool(svc.answer_with_sources, query)
         tracing.chat_text(query, answer)
@@ -116,12 +123,13 @@ async def chat_stream(query: str = Query(..., max_length=MAX_QUESTION_CHARS), se
     SSE of token deltas. We iterate the sync streaming client in a threadpool
     so the event loop stays free.
     """
-    return _stream(query, [], settings)
+    return await _stream(query, [], settings)
 
 
-def _stream(query: str, history: List[dict], settings: Settings) -> StreamingResponse:
+async def _stream(query: str, history: list[dict], settings: Settings) -> StreamingResponse:
     charge_model_call()
 
+    grounded = await catalog_answer(query, settings)
     trace = tracing.chat_text(query)
     if trace is not None:
         trace.deferred = True   # ends with the answer, not with the response headers
@@ -144,7 +152,8 @@ def _stream(query: str, history: List[dict], settings: Settings) -> StreamingRes
 
         any_tokens = False
         try:
-            for token in get_chat_service(settings).stream_answer(query, history):
+            tokens = [grounded[0]] if grounded else get_chat_service(settings).stream_answer(query, history)
+            for token in tokens:
                 if token:
                     any_tokens = True
                     said.append(token)
@@ -180,4 +189,4 @@ async def chat_stream_post(req: ChatRequest, settings: Settings = Depends(get_se
         q = req.as_text()
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e))
-    return _stream(q, req.history(), settings)
+    return await _stream(q, req.history(), settings)
