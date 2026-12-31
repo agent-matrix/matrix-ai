@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Optional catalog read profiles for v1 chat and v2 deliberation. A selected
+  read now carries a separate evidence index when this profile is enabled.
+
 ### Changed
 
 - No model names in the code or configuration. The best current model of each
