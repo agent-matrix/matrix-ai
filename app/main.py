@@ -192,6 +192,8 @@ def create_app() -> FastAPI:
         # Name the trace after the route template (/v1/plan, /items/{id}),
         # never the raw path, which may carry user-controlled text.
         route = _route_template(app, request.scope)
+        if route == "unmatched":   # bots try addresses that don't exist; the server log has them
+            return await call_next(request)
         t0 = time.time()
         name = _NAMES.get(f"{request.method} {route}")
         with tracing.request(name or f"{request.method} {route}", [tracing.TAG]) as span:

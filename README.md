@@ -331,7 +331,7 @@ LANGFUSE_SECRET_KEY=sk-lf-...
 LANGFUSE_BASE_URL=https://us.cloud.langfuse.com   # EU: https://cloud.langfuse.com
 ```
 
-* **One trace per request**, named after the route template (`POST /v1/chat`, `/v1/plan`, `/v2/deliberate`, …; unknown paths are `unmatched`), tagged `matrix-ai`. Health checks and docs are not traced.
+* **One trace per request**, named after the route template (`POST /v1/chat`, `/v1/plan`, `/v2/deliberate`, …), tagged `matrix-ai`. Model calls carry the token counts that the provider reports. Health checks, pages, docs and addresses that don't exist are not traced.
 * **Model calls nest under it:** `llm.cascade` with one generation per provider attempt (`llm.groq`, `llm.gemini`, `llm.router`), plus `llm.matrixllm` for deliberation. Each records provider, model, attempt, latency, token usage when the provider returns it, and the error class on failure (level `ERROR`).
 * **Streams:** a streamed answer's trace stays open until the stream ends and records whether it completed, failed (error class) or was cancelled.
 * **Questions and answers:** sent only with `LANGFUSE_STORE_TEXT=true`, to learn what people look for. Keys, passwords, email addresses and long numbers are removed first, as far as patterns can find them, and the chat page tells visitors that chats are saved. People may still type personal data: keep access to the Langfuse project limited and set its data retention.
