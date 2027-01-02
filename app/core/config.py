@@ -1,7 +1,13 @@
 from __future__ import annotations
-import os, yaml
-from pydantic import BaseModel, AnyHttpUrl, AliasChoices, Field
-from typing import Optional, List
+
+import os
+from typing import List, Optional
+
+import yaml
+from pydantic import AliasChoices, AnyHttpUrl, BaseModel, Field
+
+from .catalog_scope import ReadProfile
+
 
 class ModelCfg(BaseModel):
     # Models are chosen at run time (app/core/inference/model_catalog.py).
@@ -29,6 +35,8 @@ class RagCfg(BaseModel):
     top_k: int = 4
 
 class MatrixHubCfg(BaseModel):
+    # None preserves the legacy routes. An explicit empty list fails closed.
+    read_profiles: list[ReadProfile] | None = Field(default=None, max_length=32)
     base_url: AnyHttpUrl = "https://api.matrixhub.io"
     # Optional token (admin endpoints are NOT expected to be used by matrix-ai)
     token: Optional[str] = Field(
