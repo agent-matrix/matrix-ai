@@ -24,6 +24,7 @@ GROQ → Gemini → Hugging Face Inference Router
 """
 
 from typing import Any, Dict, Generator, Iterable, Iterator, List, Optional, Tuple, Union
+from contextvars import ContextVar
 import json
 import logging
 import os
@@ -113,6 +114,23 @@ def _ensure_messages(msgs: Iterable[Message]) -> List[Message]:
         content = m.get("content", "")
         out.append({"role": role, "content": content})
     return out
+
+
+# Where the running call puts the token counts that its provider reports.
+_usage: ContextVar[Optional[Dict[str, int]]] = ContextVar("matrix_ai_usage", default=None)
+
+
+def _note_usage(sink: Optional[Dict[str, int]], usage: Any) -> None:
+    """Keep the token counts of an answer, for tracing. Never raises."""
+    if sink is None or not usage:
+        return
+    for key, names in (("input", ("prompt_tokens", "prompt_token_count")),
+                       ("output", ("completion_tokens", "candidates_token_count")),
+                       ("total", ("total_tokens", "total_token_count"))):
+        for name in names:
+            value = usage.get(name) if isinstance(usage, dict) else getattr(usage, name, None)
+            if isinstance(value, int) and not isinstance(value, bool):
+                sink[key] = value
 
 
 def _without_thinking(chunks: Iterable[str]) -> Generator[str, None, None]:
@@ -231,7 +249,7 @@ class GroqProvider:
         max_new_tokens: int,
         stream: bool,
     ) -> Union[str, Generator[str, None, None]]:
-        msgs = _ensure_messages(messages)
+        msgs, sink = _ensure_messages(messages), _usage.get()
         try:
             completion = self._create(
                 choice,
@@ -246,6 +264,8 @@ class GroqProvider:
                     try:
                         for chunk in completion:
                             # The last chunk may carry usage only, with no choices.
+                            _note_usage(sink, getattr(chunk, "usage", None)
+                                        or getattr(getattr(chunk, "x_groq", None), "usage", None))
                             part = chunk.choices[0].delta.content if chunk.choices else None
                             if part:
                                 yield part
@@ -254,6 +274,7 @@ class GroqProvider:
                 return gen()
             else:
                 # Non-streaming: return final message content
+                _note_usage(sink, getattr(completion, "usage", None))
                 return completion.choices[0].message.content or ""
         except Exception as e:
             raise _wrap("GROQ", e) from e
@@ -326,6 +347,7 @@ class GeminiProvider:
                 ),
             )
             text = getattr(resp, "text", "") or ""
+            _note_usage(_usage.get(), getattr(resp, "usage_metadata", None))
 
             if stream:
                 # Fake streaming for API parity: one chunk
@@ -368,7 +390,8 @@ class HfRouterProvider:
             return rank_router(r.json()["data"], self.max_price)
         return CATALOGS[self.name].candidates(load, self.pinned)
 
-    def _sse_stream(self, resp: requests.Response) -> Generator[str, None, None]:
+    def _sse_stream(self, resp: requests.Response,
+                    sink: Optional[Dict[str, int]] = None) -> Generator[str, None, None]:
         try:
             with resp:
                 resp.encoding = "utf-8"  # event streams are UTF-8; requests would guess Latin-1
@@ -383,6 +406,7 @@ class HfRouterProvider:
                     except ValueError:
                         continue
                     self._raise_reported_error(event)
+                    _note_usage(sink, event.get("usage") if isinstance(event, dict) else None)
                     try:
                         content = event["choices"][0].get("delta", {}).get("content")
                     except Exception:
@@ -434,7 +458,7 @@ class HfRouterProvider:
                 detail = r.text[:300]
                 r.close()
                 raise ProviderError(f"HF Router HTTP {r.status_code}: {detail}", r.status_code)
-            return self._sse_stream(r)  # closes the response when it ends
+            return self._sse_stream(r, _usage.get())  # closes the response when it ends
         else:
             r = self._post(headers=headers, json=payload)
             if r.status_code >= 400:
@@ -442,6 +466,7 @@ class HfRouterProvider:
             try:
                 obj = r.json()
                 self._raise_reported_error(obj)
+                _note_usage(_usage.get(), obj.get("usage"))
                 return obj["choices"][0]["message"]["content"] or ""
             except ProviderError:
                 raise
@@ -517,7 +542,8 @@ class MultiProviderChat:
                 t0 = time.time()
                 with tracing.observe(f"llm.{provider.name}", "generation", model=choice.id) as gen:
                     gen.update(provider=provider.name, attempt=attempt, stream=False,
-                               temperature=temp, max_new_tokens=mx)
+                               temperature=temp, max_new_tokens=mx, usage=(sink := {}))
+                    counting = _usage.set(sink)
                     try:
                         answer = "".join(_without_thinking([provider.chat(choice, msgs, temp, mx, False)]))
                         if not answer.strip():
@@ -527,6 +553,8 @@ class MultiProviderChat:
                                    latency_ms=round((time.time() - t0) * 1000))
                         outcome["error"] = last_err = e
                         continue
+                    finally:
+                        _usage.reset(counting)
                     gen.update(ok=True, latency_ms=round((time.time() - t0) * 1000), output_chars=len(answer))
                 logger.info("%s answered with %s in %.2fs", provider.name, choice.id, time.time() - t0)
                 cascade.update(provider=provider.name, attempts=attempt, ok=True)
@@ -576,7 +604,8 @@ class MultiProviderChat:
             t0 = time.time()
             gen = cascade.child(f"llm.{provider.name}", "generation", model=choice.id)
             gen.update(provider=provider.name, attempt=attempt, stream=True,
-                       temperature=temp, max_new_tokens=mx)
+                       temperature=temp, max_new_tokens=mx, usage=(sink := {}))   # filled until the stream ends
+            counting = _usage.set(sink)
             try:
                 result = provider.chat(choice, msgs, temp, mx, True)
                 chunks = _without_thinking([result] if isinstance(result, str) else result)
@@ -591,6 +620,8 @@ class MultiProviderChat:
                 gen.end()
                 outcome["error"] = last_err = e
                 continue
+            finally:
+                _usage.reset(counting)
             logger.info("%s started streaming with %s in %.2fs", provider.name, choice.id, time.time() - t0)
             cascade.update(provider=provider.name, attempts=attempt)
             return _TracedStream(first, chunks, gen, cascade, t0)

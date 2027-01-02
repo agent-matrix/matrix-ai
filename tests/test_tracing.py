@@ -121,9 +121,9 @@ def test_requests_traced_health_not(collector):
         client.post("/v1/chat", json={})
         client.get("/v1/fixture_secret_path?q=fixture_secret_query")
         client.get("/v1/chat/fixture_secret_path_2")
-        data = _flushed(received, b"GET unmatched")
+        data = _flushed(received, b"Matrix AI chat")
     tracing.reset()
-    assert b"GET unmatched" in data   # route template, never the raw path
+    assert b"unmatched" not in data   # bots that try unknown addresses are no AI activity
     assert b"fixture_secret_path" not in data
     assert b"matrix-ai" in data  # tag
     assert b"fixture_secret_query" not in data  # never the query string
