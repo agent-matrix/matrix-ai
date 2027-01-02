@@ -76,15 +76,17 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(answer[0], json.dumps({"error": {"message": answer[1]}}).encode(), "application/json")
         if isinstance(answer, bytes):
             return self._send(200, answer, "text/event-stream" if body.get("stream") else "application/json")
+        usage = {"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18}
         if name == "gemini":
-            out = {"candidates": [{"content": {"role": "model", "parts": [{"text": answer}]}}]}
+            out = {"candidates": [{"content": {"role": "model", "parts": [{"text": answer}]}}],
+                   "usageMetadata": {"promptTokenCount": 11, "candidatesTokenCount": 7, "totalTokenCount": 18}}
         elif body.get("stream"):
             parts = [{"choices": [{"index": 0, "delta": {"content": c}}]} for c in answer]
-            parts.append({"choices": []})  # usage-only last chunk
+            parts.append({"choices": [], **({"x_groq": {"usage": usage}} if name == "groq" else {"usage": usage})})  # usage-only last chunk
             text = "".join(f"data: {json.dumps(p, ensure_ascii=False)}\n\n" for p in parts) + "data: [DONE]\n\n"
             return self._send(200, text.encode(), "text/event-stream")
         else:
-            out = {"choices": [{"index": 0, "message": {"role": "assistant", "content": answer}}]}
+            out = {"choices": [{"index": 0, "message": {"role": "assistant", "content": answer}}], "usage": usage}
         self._send(200, json.dumps(out).encode(), "application/json")
 
     def _send(self, status, data, ctype):
@@ -124,6 +126,17 @@ def called(fake):
 def ask(order, stream=False, **model):
     out = MultiProviderChat(Settings(provider_order=order, model=model)).chat(MESSAGES, stream=stream)
     return out if isinstance(out, str) else "".join(out)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("name", ["groq", "gemini", "router"])
+def test_tokens_are_traced(fake, monkeypatch, name, stream):
+    sent = []
+    monkeypatch.setattr(providers.tracing, "_apply", lambda _span, kind, fields: sent.append((kind, dict(fields))))
+    fake.answers[name] = "Ciao"
+    ask([name], stream)
+    assert [f["usage"] for kind, f in sent if kind == "generation"] == [{"input": 11, "output": 7, "total": 18}]
+    assert providers._usage.get() is None
 
 
 @pytest.mark.parametrize("stream", [False, True])
